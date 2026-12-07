@@ -137,87 +137,87 @@ OBJC_EXTERN UIImage *_UICreateScreenUIImage(void);
 }
 
 /*
- Capture the display through the system snapshot service.
+ Rotate a CGImage so that its pixel layout matches what ZXNormalizeTouch()
+ assumes for the given frame, then scale it to the frame's pixel size.
 
- _UICreateScreenUIImage() goes through SpringBoard's own screenshot path, so it
- returns the whole display on every device. The IOSurface/CARenderServer route
- below is kept as a fallback for older systems, but on iOS 18 iPads
- CARenderServerRenderDisplay only fills a square region of the surface we
- allocate, which is what produced the cropped 1620x1620 images.
-
- The system snapshot comes back in the device's natural orientation, while touch
- and OCR work in the getScreenFrame coordinate space. Rotate the snapshot into
- that same space so screenshot pixels and touch coordinates stay aligned.
+ _UICreateScreenUIImage() always hands back the display in its natural
+ orientation (portrait on iPhone and on every iPad), while touch input is
+ normalized against getScreenFrame(), which swaps width and height once the
+ app is rotated to landscape. Rendering straight into a frame-sized context
+ would therefore squash a landscape frame onto a portrait capture, so the
+ capture has to be rotated explicitly first.
  */
-+ (CGImageRef)createScreenShotViaUICreateScreenUIImage
+static CGImageRef ZXCreateImageAlignedToFrame(CGImageRef raw, ZXScreenFrame frame)
 {
-    UIImage *image = _UICreateScreenUIImage();
-    if (!image) {
-        return NULL;
+    if (!raw || frame.width <= 0 || frame.height <= 0) {
+        return raw ? CGImageRetain(raw) : NULL;
     }
 
-    ZXScreenFrame frame = [self getScreenFrame];
-    CGImageRef raw = image.CGImage;
     size_t rawW = CGImageGetWidth(raw);
     size_t rawH = CGImageGetHeight(raw);
-
-    NSLog(@"com.zjx.springboard: system snapshot raw=%zux%zu target=%dx%d rotation=%d",
-          rawW, rawH, frame.width, frame.height, (int)frame.rotation);
-
-    if (frame.width <= 0 || frame.height <= 0) {
+    if (rawW == 0 || rawH == 0) {
         return CGImageRetain(raw);
     }
 
-    // Already in the target orientation: hand it back untouched.
-    if ((int)rawW == frame.width && (int)rawH == frame.height) {
-        return CGImageRetain(raw);
+    // Which way the capture has to turn so its pixel layout lines up with the
+    // frame. The snapshot is portrait-natural, so a landscape frame (rotation
+    // 3/4) needs a quarter turn; an upside-down frame needs a half turn.
+    UIImageOrientation orientation;
+    switch (frame.rotation) {
+        case ZXFrameRotatedLeft:
+            orientation = (rawH > rawW) ? UIImageOrientationLeft
+                                        : UIImageOrientationUp;
+            break;
+        case ZXFrameRotatedRight:
+            orientation = (rawH > rawW) ? UIImageOrientationRight
+                                        : UIImageOrientationUp;
+            break;
+        case ZXFrameUpsideDown:
+            orientation = UIImageOrientationDown;
+            break;
+        case ZXFrameUpright:
+        default:
+            orientation = UIImageOrientationUp;
+            break;
     }
 
-    UIImageOrientation orientation = UIImageOrientationUp;
-    BOOL rotate = rawW != rawH;
-    if (rotate) {
-        // The snapshot is portrait-natural; the frame may be landscape.
-        BOOL snapshotIsPortrait = rawH > rawW;
-        BOOL frameIsPortrait = frame.height > frame.width;
-        if (snapshotIsPortrait != frameIsPortrait) {
-            switch (frame.rotation) {
-                case ZXFrameRotatedRight: orientation = UIImageOrientationLeft; break;
-                case ZXFrameRotatedLeft: orientation = UIImageOrientationRight; break;
-                case ZXFrameUpsideDown: orientation = UIImageOrientationDown; break;
-                default: orientation = UIImageOrientationRight; break;
-            }
-        }
-    }
+    UIImage *image = [UIImage imageWithCGImage:raw scale:1.0 orientation:orientation];
+    CGSize target = CGSizeMake(frame.width, frame.height);
 
-    UIImage *oriented = [UIImage imageWithCGImage:raw scale:1.0 orientation:orientation];
-    CGSize pixelSize = CGSizeMake(frame.width, frame.height);
-    UIGraphicsBeginImageContextWithOptions(pixelSize, YES, 1.0);
-    [oriented drawInRect:CGRectMake(0, 0, pixelSize.width, pixelSize.height)];
-    UIImage *result = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsBeginImageContextWithOptions(target, YES, 1.0);
+    [image drawInRect:CGRectMake(0, 0, target.width, target.height)];
+    UIImage *aligned = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
-    CGImageRef out = result.CGImage;
+    CGImageRef out = aligned ? aligned.CGImage : NULL;
     if (!out) {
         return CGImageRetain(raw);
     }
-    NSLog(@"com.zjx.springboard: system snapshot normalized to %zux%zu",
+
+    NSLog(@"com.zjx.springboard: snapshot raw=%zux%zu rotation=%d -> aligned %zux%zu",
+          rawW, rawH, (int)frame.rotation,
           CGImageGetWidth(out), CGImageGetHeight(out));
     return CGImageRetain(out);
 }
 
 + (CGImageRef)createScreenShotCGImageRef
 {
-    // Preferred path: system snapshot, always the full display.
-    CGImageRef systemShot = [self createScreenShotViaUICreateScreenUIImage];
-    if (systemShot) {
-        return systemShot;
-    }
-    NSLog(@"com.zjx.springboard: _UICreateScreenUIImage unavailable, "
-          @"falling back to IOSurface render");
-
     ZXScreenFrame frame = [self getScreenFrame];
     if (frame.width <= 0 || frame.height <= 0) {
         return NULL;
     }
+
+    // Preferred path: the system snapshot covers the whole display on every
+    // device, unlike CARenderServerRenderDisplay which on iOS 18 iPads only
+    // fills a square region of the surface we allocate.
+    UIImage *snapshot = _UICreateScreenUIImage();
+    if (snapshot) {
+        CGImageRef systemShot = ZXCreateImageAlignedToFrame(snapshot.CGImage, frame);
+        if (systemShot) {
+            return systemShot;
+        }
+    }
+    NSLog(@"com.zjx.springboard: system snapshot unavailable, "
+          @"falling back to IOSurface render");
 
     // The render surface is portrait on most devices and quarter-turned on
     // newer iPads. Undo that hardware rotation before applying the app rotation.
@@ -243,14 +243,14 @@ OBJC_EXTERN UIImage *_UICreateScreenUIImage(void);
         NSLog(@"com.zjx.springboard: device=%@ landscapeRenderSurface=%d",
               model, (int)landscapeRenderSurface);
     });
-    BOOL frameIsRotated = frame.rotation == ZXFrameRotatedLeft || frame.rotation == ZXFrameRotatedRight;
-    BOOL swapDimensions = landscapeRenderSurface != frameIsRotated;
-    int width = swapDimensions ? frame.height : frame.width;
-    int height = swapDimensions ? frame.width : frame.height;
+    (void)landscapeRenderSurface;
 
-    NSLog(@"com.zjx.springboard: frame=%dx%d rotation=%d swap=%d buffer=%dx%d",
-          frame.width, frame.height, (int)frame.rotation,
-          (int)swapDimensions, width, height);
+    // Render straight at the frame size, which is what touch normalizes against.
+    int width = frame.width;
+    int height = frame.height;
+
+    NSLog(@"com.zjx.springboard: frame=%dx%d rotation=%d buffer=%dx%d",
+          frame.width, frame.height, (int)frame.rotation, width, height);
 
     int bytesPerElement = 4;
     int bytesPerRow = roundUp(bytesPerElement * width, 32);
@@ -292,36 +292,15 @@ OBJC_EXTERN UIImage *_UICreateScreenUIImage(void);
     if (capture) {
         size_t cw = CGImageGetWidth(capture);
         size_t ch = CGImageGetHeight(capture);
-        NSLog(@"com.zjx.springboard: IOSurface capture %zux%zu (expected %dx%d)",
-              cw, ch, width, height);
+        NSLog(@"com.zjx.springboard: IOSurface capture %zux%zu (frame %dx%d)",
+              cw, ch, frame.width, frame.height);
         if (cw == 0 || ch == 0) {
             CGImageRelease(capture);
             return NULL;
         }
     }
 
-    // UIImage rotation is clockwise in screen coordinates. The render surface
-    // on newer iPads needs one additional clockwise quarter turn.
-    UIImageOrientation rotation;
-    switch (frame.rotation) {
-        case ZXFrameRotatedLeft: rotation = landscapeRenderSurface ? UIImageOrientationUp : UIImageOrientationLeft; break;
-        case ZXFrameRotatedRight: rotation = landscapeRenderSurface ? UIImageOrientationDown : UIImageOrientationRight; break;
-        case ZXFrameUpsideDown: rotation = landscapeRenderSurface ? UIImageOrientationLeft : UIImageOrientationDown; break;
-        default: rotation = landscapeRenderSurface ? UIImageOrientationRight : UIImageOrientationUp; break;
-    }
-    if (!capture || rotation == UIImageOrientationUp) {
-        return capture;
-    }
-
-    UIImage *image = [UIImage imageWithCGImage:capture scale:1.0 orientation:rotation];
-    CGImageRelease(capture);
-    CGSize pixelSize = CGSizeMake(frame.width, frame.height);
-    UIGraphicsBeginImageContextWithOptions(pixelSize, YES, 1.0);
-    [image drawInRect:CGRectMake(0, 0, pixelSize.width, pixelSize.height)];
-    UIImage *orientedImage = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    CGImageRef result = orientedImage.CGImage;
-    return result ? CGImageRetain(result) : NULL;
+    return capture;
 }
 
 
