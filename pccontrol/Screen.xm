@@ -136,8 +136,37 @@ OBJC_EXTERN UIImage *_UICreateScreenUIImage(void);
     return _UICreateScreenUIImage();
 }
 
+/*
+ Capture the display through the system snapshot service.
+
+ _UICreateScreenUIImage() goes through SpringBoard's own screenshot path, so it
+ returns the whole display on every device. The IOSurface/CARenderServer route
+ below is kept as a fallback for older systems, but on iOS 18 iPads
+ CARenderServerRenderDisplay only fills a square region of the surface we
+ allocate, which is what produced the cropped 1620x1620 images.
+ */
++ (CGImageRef)createScreenShotViaUICreateScreenUIImage
+{
+    UIImage *image = _UICreateScreenUIImage();
+    if (!image) {
+        return NULL;
+    }
+    CGImageRef cg = CGImageRetain(image.CGImage);
+    NSLog(@"com.zjx.springboard: screenshot via _UICreateScreenUIImage: %zux%zu",
+          CGImageGetWidth(cg), CGImageGetHeight(cg));
+    return cg;
+}
+
 + (CGImageRef)createScreenShotCGImageRef
 {
+    // Preferred path: system snapshot, always the full display.
+    CGImageRef systemShot = [self createScreenShotViaUICreateScreenUIImage];
+    if (systemShot) {
+        return systemShot;
+    }
+    NSLog(@"com.zjx.springboard: _UICreateScreenUIImage unavailable, "
+          @"falling back to IOSurface render");
+
     ZXScreenFrame frame = [self getScreenFrame];
     if (frame.width <= 0 || frame.height <= 0) {
         return NULL;
@@ -145,16 +174,36 @@ OBJC_EXTERN UIImage *_UICreateScreenUIImage(void);
 
     // The render surface is portrait on most devices and quarter-turned on
     // newer iPads. Undo that hardware rotation before applying the app rotation.
+    //
+    // The model list is explicit on purpose: an earlier regex
+    // "^iPad(?:[89]|[1-9][0-9]+)," matched iPad12,1 by accident, which flipped
+    // the rotation branch on devices whose surface is not landscape.
     static BOOL landscapeRenderSurface;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        landscapeRenderSurface = [getDeviceName() rangeOfString:@"^iPad(?:[89]|[1-9][0-9]+),"
-                                                       options:NSRegularExpressionSearch].location != NSNotFound;
+        NSString *model = getDeviceName();
+        landscapeRenderSurface = NO;
+        if ([model hasPrefix:@"iPad"]) {
+            NSInteger major = 0;
+            NSScanner *scanner = [NSScanner scannerWithString:model];
+            if ([scanner scanString:@"iPad" intoString:NULL]) {
+                [scanner scanInteger:&major];
+            }
+            // iPad 8/9 and everything from iPad 10 on use a landscape-framed
+            // render surface.
+            landscapeRenderSurface = (major == 8 || major == 9 || major >= 10);
+        }
+        NSLog(@"com.zjx.springboard: device=%@ landscapeRenderSurface=%d",
+              model, (int)landscapeRenderSurface);
     });
     BOOL frameIsRotated = frame.rotation == ZXFrameRotatedLeft || frame.rotation == ZXFrameRotatedRight;
     BOOL swapDimensions = landscapeRenderSurface != frameIsRotated;
     int width = swapDimensions ? frame.height : frame.width;
     int height = swapDimensions ? frame.width : frame.height;
+
+    NSLog(@"com.zjx.springboard: frame=%dx%d rotation=%d swap=%d buffer=%dx%d",
+          frame.width, frame.height, (int)frame.rotation,
+          (int)swapDimensions, width, height);
 
     int bytesPerElement = 4;
     int bytesPerRow = roundUp(bytesPerElement * width, 32);
@@ -188,10 +237,21 @@ OBJC_EXTERN UIImage *_UICreateScreenUIImage(void);
     }
 
     CARenderServerRenderDisplay(0, CFSTR("LCD"), screenSurface, 0, 0);
-        
+
     CGImageRef capture = UICreateCGImageFromIOSurface(screenSurface);
     IOSurfaceUnlock(screenSurface, 0, NULL);
     CFRelease(screenSurface);
+
+    if (capture) {
+        size_t cw = CGImageGetWidth(capture);
+        size_t ch = CGImageGetHeight(capture);
+        NSLog(@"com.zjx.springboard: IOSurface capture %zux%zu (expected %dx%d)",
+              cw, ch, width, height);
+        if (cw == 0 || ch == 0) {
+            CGImageRelease(capture);
+            return NULL;
+        }
+    }
 
     // UIImage rotation is clockwise in screen coordinates. The render surface
     // on newer iPads needs one additional clockwise quarter turn.
