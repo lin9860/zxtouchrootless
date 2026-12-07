@@ -147,6 +147,19 @@ OBJC_EXTERN UIImage *_UICreateScreenUIImage(void);
  would therefore squash a landscape frame onto a portrait capture, so the
  capture has to be rotated explicitly first.
  */
+/*
+ Rotate a CGImage so that its pixel layout matches what ZXNormalizeTouch()
+ assumes for the given frame, then scale it to the frame's pixel size.
+
+ _UICreateScreenUIImage() always hands back the display in its natural
+ orientation (portrait on iPhone and on every iPad), while touch input is
+ normalized against getScreenFrame(), which swaps width and height once the
+ app is rotated to landscape. Rendering straight into a frame-sized context
+ would therefore squash a landscape frame onto a portrait capture, so the
+ capture has to be rotated explicitly first.
+
+ The caller owns the returned CGImage and must CGImageRelease it.
+ */
 static CGImageRef ZXCreateImageAlignedToFrame(CGImageRef raw, ZXScreenFrame frame)
 {
     if (!raw || frame.width <= 0 || frame.height <= 0) {
@@ -159,36 +172,55 @@ static CGImageRef ZXCreateImageAlignedToFrame(CGImageRef raw, ZXScreenFrame fram
         return CGImageRetain(raw);
     }
 
-    // Which way the capture has to turn so its pixel layout lines up with the
-    // frame. The snapshot is portrait-natural, so a landscape frame (rotation
-    // 3/4) needs a quarter turn; an upside-down frame needs a half turn.
-    UIImageOrientation orientation;
-    switch (frame.rotation) {
-        case ZXFrameRotatedLeft:
-            orientation = (rawH > rawW) ? UIImageOrientationLeft
-                                        : UIImageOrientationUp;
-            break;
-        case ZXFrameRotatedRight:
-            orientation = (rawH > rawW) ? UIImageOrientationRight
-                                        : UIImageOrientationUp;
-            break;
-        case ZXFrameUpsideDown:
-            orientation = UIImageOrientationDown;
-            break;
-        case ZXFrameUpright:
-        default:
-            orientation = UIImageOrientationUp;
-            break;
+    // Already exactly the frame size: nothing to do.
+    if ((int)rawW == frame.width && (int)rawH == frame.height) {
+        return CGImageRetain(raw);
     }
 
-    UIImage *image = [UIImage imageWithCGImage:raw scale:1.0 orientation:orientation];
-    CGSize target = CGSizeMake(frame.width, frame.height);
+    BOOL swapAxes = ((int)rawW == frame.height && (int)rawH == frame.width);
+    BOOL sameAxes = ((int)rawW == frame.width && (int)rawH == frame.height);
 
-    UIGraphicsBeginImageContextWithOptions(target, YES, 1.0);
-    [image drawInRect:CGRectMake(0, 0, target.width, target.height)];
-    UIImage *aligned = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    CGImageRef out = aligned ? aligned.CGImage : NULL;
+    if (!swapAxes && !sameAxes) {
+        // Unexpected geometry; hand the capture back untouched rather than
+        // allocating a large context on a guess.
+        return CGImageRetain(raw);
+    }
+
+    // Draw into a bitmap context of the frame size. Rotation is expressed by
+    // transforming the CTM before drawing, which avoids the intermediate
+    // UIImage that the previous implementation created and leaked.
+    size_t bpr = (size_t)frame.width * 4;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) {
+        return CGImageRetain(raw);
+    }
+    CGContextRef ctx = CGBitmapContextCreate(NULL, (size_t)frame.width, (size_t)frame.height,
+                                             8, bpr, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        return CGImageRetain(raw);
+    }
+
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
+
+    // Map the source pixels onto the destination at the right quarter turn.
+    CGContextTranslateCTM(ctx, frame.width / 2.0, frame.height / 2.0);
+    if (swapAxes) {
+        switch (frame.rotation) {
+            case ZXFrameRotatedLeft:  CGContextRotateCTM(ctx, M_PI_2);  break;
+            case ZXFrameRotatedRight: CGContextRotateCTM(ctx, -M_PI_2); break;
+            case ZXFrameUpsideDown:   CGContextRotateCTM(ctx, M_PI);    break;
+            default:                  CGContextRotateCTM(ctx, M_PI_2);  break;
+        }
+    } else if (frame.rotation == ZXFrameUpsideDown) {
+        CGContextRotateCTM(ctx, M_PI);
+    }
+    CGContextTranslateCTM(ctx, -(CGFloat)rawW / 2.0, -(CGFloat)rawH / 2.0);
+
+    CGContextDrawImage(ctx, CGRectMake(0, 0, rawW, rawH), raw);
+    CGImageRef out = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+
     if (!out) {
         return CGImageRetain(raw);
     }
@@ -196,7 +228,7 @@ static CGImageRef ZXCreateImageAlignedToFrame(CGImageRef raw, ZXScreenFrame fram
     NSLog(@"com.zjx.springboard: snapshot raw=%zux%zu rotation=%d -> aligned %zux%zu",
           rawW, rawH, (int)frame.rotation,
           CGImageGetWidth(out), CGImageGetHeight(out));
-    return CGImageRetain(out);
+    return out;   // caller owns this reference
 }
 
 + (CGImageRef)createScreenShotCGImageRef
