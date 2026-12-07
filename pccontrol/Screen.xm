@@ -144,6 +144,10 @@ OBJC_EXTERN UIImage *_UICreateScreenUIImage(void);
  below is kept as a fallback for older systems, but on iOS 18 iPads
  CARenderServerRenderDisplay only fills a square region of the surface we
  allocate, which is what produced the cropped 1620x1620 images.
+
+ The system snapshot comes back in the device's natural orientation, while touch
+ and OCR work in the getScreenFrame coordinate space. Rotate the snapshot into
+ that same space so screenshot pixels and touch coordinates stay aligned.
  */
 + (CGImageRef)createScreenShotViaUICreateScreenUIImage
 {
@@ -151,10 +155,53 @@ OBJC_EXTERN UIImage *_UICreateScreenUIImage(void);
     if (!image) {
         return NULL;
     }
-    CGImageRef cg = CGImageRetain(image.CGImage);
-    NSLog(@"com.zjx.springboard: screenshot via _UICreateScreenUIImage: %zux%zu",
-          CGImageGetWidth(cg), CGImageGetHeight(cg));
-    return cg;
+
+    ZXScreenFrame frame = [self getScreenFrame];
+    CGImageRef raw = image.CGImage;
+    size_t rawW = CGImageGetWidth(raw);
+    size_t rawH = CGImageGetHeight(raw);
+
+    NSLog(@"com.zjx.springboard: system snapshot raw=%zux%zu target=%dx%d rotation=%d",
+          rawW, rawH, frame.width, frame.height, (int)frame.rotation);
+
+    if (frame.width <= 0 || frame.height <= 0) {
+        return CGImageRetain(raw);
+    }
+
+    // Already in the target orientation: hand it back untouched.
+    if ((int)rawW == frame.width && (int)rawH == frame.height) {
+        return CGImageRetain(raw);
+    }
+
+    UIImageOrientation orientation = UIImageOrientationUp;
+    BOOL rotate = rawW != rawH;
+    if (rotate) {
+        // The snapshot is portrait-natural; the frame may be landscape.
+        BOOL snapshotIsPortrait = rawH > rawW;
+        BOOL frameIsPortrait = frame.height > frame.width;
+        if (snapshotIsPortrait != frameIsPortrait) {
+            switch (frame.rotation) {
+                case ZXFrameRotatedRight: orientation = UIImageOrientationLeft; break;
+                case ZXFrameRotatedLeft: orientation = UIImageOrientationRight; break;
+                case ZXFrameUpsideDown: orientation = UIImageOrientationDown; break;
+                default: orientation = UIImageOrientationRight; break;
+            }
+        }
+    }
+
+    UIImage *oriented = [UIImage imageWithCGImage:raw scale:1.0 orientation:orientation];
+    CGSize pixelSize = CGSizeMake(frame.width, frame.height);
+    UIGraphicsBeginImageContextWithOptions(pixelSize, YES, 1.0);
+    [oriented drawInRect:CGRectMake(0, 0, pixelSize.width, pixelSize.height)];
+    UIImage *result = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    CGImageRef out = result.CGImage;
+    if (!out) {
+        return CGImageRetain(raw);
+    }
+    NSLog(@"com.zjx.springboard: system snapshot normalized to %zux%zu",
+          CGImageGetWidth(out), CGImageGetHeight(out));
+    return CGImageRetain(out);
 }
 
 + (CGImageRef)createScreenShotCGImageRef
