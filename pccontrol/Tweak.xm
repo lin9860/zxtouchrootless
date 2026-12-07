@@ -383,11 +383,11 @@ Boolean init()
             CGRect nativeBounds = [UIScreen mainScreen].nativeBounds;
             CGFloat width = nativeBounds.size.width;
             CGFloat height = nativeBounds.size.height;
-            // Keep the reported size in the device's natural orientation instead of
-            // forcing short-edge/wide-edge. On iPads nativeBounds is already
-            // landscape (2160x1620), and swapping it made every touch coordinate
-            // mismatch the screenshot (which follows the same natural orientation).
-            [Screen setScreenSize:width height:height];
+            // Keep the historical short-edge/wide-edge normalization. The screenshot
+            // path returns the display in its natural orientation, which on iPads is
+            // the portrait-normalized 1620x2160, so screenSize must stay portrait
+            // normalized too or touch coordinates will not line up with the image.
+            [Screen setScreenSize:(width<height?width:height) height:(width>height?width:height)];
             [@"3-screen-set" writeToFile:@"/var/mobile/d3.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
             popupWindow = [[PopupWindow alloc] init];
