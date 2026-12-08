@@ -136,101 +136,6 @@ OBJC_EXTERN UIImage *_UICreateScreenUIImage(void);
     return _UICreateScreenUIImage();
 }
 
-/*
- Rotate a CGImage so that its pixel layout matches what ZXNormalizeTouch()
- assumes for the given frame, then scale it to the frame's pixel size.
-
- _UICreateScreenUIImage() always hands back the display in its natural
- orientation (portrait on iPhone and on every iPad), while touch input is
- normalized against getScreenFrame(), which swaps width and height once the
- app is rotated to landscape. Rendering straight into a frame-sized context
- would therefore squash a landscape frame onto a portrait capture, so the
- capture has to be rotated explicitly first.
- */
-/*
- Rotate a CGImage so that its pixel layout matches what ZXNormalizeTouch()
- assumes for the given frame, then scale it to the frame's pixel size.
-
- _UICreateScreenUIImage() always hands back the display in its natural
- orientation (portrait on iPhone and on every iPad), while touch input is
- normalized against getScreenFrame(), which swaps width and height once the
- app is rotated to landscape. Rendering straight into a frame-sized context
- would therefore squash a landscape frame onto a portrait capture, so the
- capture has to be rotated explicitly first.
-
- The caller owns the returned CGImage and must CGImageRelease it.
- */
-static CGImageRef ZXCreateImageAlignedToFrame(CGImageRef raw, ZXScreenFrame frame)
-{
-    if (!raw || frame.width <= 0 || frame.height <= 0) {
-        return raw ? CGImageRetain(raw) : NULL;
-    }
-
-    size_t rawW = CGImageGetWidth(raw);
-    size_t rawH = CGImageGetHeight(raw);
-    if (rawW == 0 || rawH == 0) {
-        return CGImageRetain(raw);
-    }
-
-    // Already exactly the frame size: nothing to do.
-    if ((int)rawW == frame.width && (int)rawH == frame.height) {
-        return CGImageRetain(raw);
-    }
-
-    BOOL swapAxes = ((int)rawW == frame.height && (int)rawH == frame.width);
-    BOOL sameAxes = ((int)rawW == frame.width && (int)rawH == frame.height);
-
-    if (!swapAxes && !sameAxes) {
-        // Unexpected geometry; hand the capture back untouched rather than
-        // allocating a large context on a guess.
-        return CGImageRetain(raw);
-    }
-
-    // Draw into a bitmap context of the frame size. Rotation is expressed by
-    // transforming the CTM before drawing, which avoids the intermediate
-    // UIImage that the previous implementation created and leaked.
-    size_t bpr = (size_t)frame.width * 4;
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    if (!cs) {
-        return CGImageRetain(raw);
-    }
-    CGContextRef ctx = CGBitmapContextCreate(NULL, (size_t)frame.width, (size_t)frame.height,
-                                             8, bpr, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-    CGColorSpaceRelease(cs);
-    if (!ctx) {
-        return CGImageRetain(raw);
-    }
-
-    CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
-
-    // Map the source pixels onto the destination at the right quarter turn.
-    CGContextTranslateCTM(ctx, frame.width / 2.0, frame.height / 2.0);
-    if (swapAxes) {
-        switch (frame.rotation) {
-            case ZXFrameRotatedLeft:  CGContextRotateCTM(ctx, M_PI_2);  break;
-            case ZXFrameRotatedRight: CGContextRotateCTM(ctx, -M_PI_2); break;
-            case ZXFrameUpsideDown:   CGContextRotateCTM(ctx, M_PI);    break;
-            default:                  CGContextRotateCTM(ctx, M_PI_2);  break;
-        }
-    } else if (frame.rotation == ZXFrameUpsideDown) {
-        CGContextRotateCTM(ctx, M_PI);
-    }
-    CGContextTranslateCTM(ctx, -(CGFloat)rawW / 2.0, -(CGFloat)rawH / 2.0);
-
-    CGContextDrawImage(ctx, CGRectMake(0, 0, rawW, rawH), raw);
-    CGImageRef out = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-
-    if (!out) {
-        return CGImageRetain(raw);
-    }
-
-    NSLog(@"com.zjx.springboard: snapshot raw=%zux%zu rotation=%d -> aligned %zux%zu",
-          rawW, rawH, (int)frame.rotation,
-          CGImageGetWidth(out), CGImageGetHeight(out));
-    return out;   // caller owns this reference
-}
-
 + (CGImageRef)createScreenShotCGImageRef
 {
     ZXScreenFrame frame = [self getScreenFrame];
@@ -238,50 +143,26 @@ static CGImageRef ZXCreateImageAlignedToFrame(CGImageRef raw, ZXScreenFrame fram
         return NULL;
     }
 
-    // Preferred path: the system snapshot covers the whole display on every
-    // device, unlike CARenderServerRenderDisplay which on iOS 18 iPads only
-    // fills a square region of the surface we allocate.
-    UIImage *snapshot = _UICreateScreenUIImage();
-    if (snapshot) {
-        CGImageRef systemShot = ZXCreateImageAlignedToFrame(snapshot.CGImage, frame);
-        if (systemShot) {
-            return systemShot;
-        }
-    }
-    NSLog(@"com.zjx.springboard: system snapshot unavailable, "
-          @"falling back to IOSurface render");
-
     // The render surface is portrait on most devices and quarter-turned on
     // newer iPads. Undo that hardware rotation before applying the app rotation.
-    //
-    // The model list is explicit on purpose: an earlier regex
-    // "^iPad(?:[89]|[1-9][0-9]+)," matched iPad12,1 by accident, which flipped
-    // the rotation branch on devices whose surface is not landscape.
     static BOOL landscapeRenderSurface;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *model = getDeviceName();
-        landscapeRenderSurface = NO;
-        if ([model hasPrefix:@"iPad"]) {
-            NSInteger major = 0;
-            NSScanner *scanner = [NSScanner scannerWithString:model];
-            if ([scanner scanString:@"iPad" intoString:NULL]) {
-                [scanner scanInteger:&major];
-            }
-            // iPad 8/9 and everything from iPad 10 on use a landscape-framed
-            // render surface.
-            landscapeRenderSurface = (major == 8 || major == 9 || major >= 10);
-        }
-        NSLog(@"com.zjx.springboard: device=%@ landscapeRenderSurface=%d",
-              model, (int)landscapeRenderSurface);
+        landscapeRenderSurface = [getDeviceName() rangeOfString:@"^iPad(?:[89]|[1-9][0-9]+),"
+                                                       options:NSRegularExpressionSearch].location != NSNotFound;
     });
-    (void)landscapeRenderSurface;
-
-    // Render straight at the frame size, which is what touch normalizes against.
-    int width = frame.width;
-    int height = frame.height;
-
-    NSLog(@"com.zjx.springboard: frame=%dx%d rotation=%d buffer=%dx%d",
+    // CARenderServerRenderDisplay only ever fills a portrait-oriented surface
+    // completely. Allocating it at the landscape frame size (2160x1620) left the
+    // right 540px blank on iPads, which is why the old code had to fall back to
+    // _UICreateScreenUIImage - and that path allocates a fresh full-screen image
+    // on every call, exhausting SpringBoard's heap under repeated captures.
+    //
+    // Allocating the surface at the portrait physical size (1620x2160) keeps the
+    // capture on the GPU-backed IOSurface path, so memory stays flat, and the
+    // quarter turn below brings it back to the frame orientation.
+    int width = (frame.width < frame.height) ? frame.width : frame.height;
+    int height = (frame.width < frame.height) ? frame.height : frame.width;
+    NSLog(@"com.zjx.springboard: frame=%dx%d rot=%d surface=%dx%d",
           frame.width, frame.height, (int)frame.rotation, width, height);
 
     int bytesPerElement = 4;
@@ -316,23 +197,57 @@ static CGImageRef ZXCreateImageAlignedToFrame(CGImageRef raw, ZXScreenFrame fram
     }
 
     CARenderServerRenderDisplay(0, CFSTR("LCD"), screenSurface, 0, 0);
-
+        
     CGImageRef capture = UICreateCGImageFromIOSurface(screenSurface);
     IOSurfaceUnlock(screenSurface, 0, NULL);
     CFRelease(screenSurface);
 
-    if (capture) {
-        size_t cw = CGImageGetWidth(capture);
-        size_t ch = CGImageGetHeight(capture);
-        NSLog(@"com.zjx.springboard: IOSurface capture %zux%zu (frame %dx%d)",
-              cw, ch, frame.width, frame.height);
-        if (cw == 0 || ch == 0) {
-            CGImageRelease(capture);
-            return NULL;
-        }
+    // UIImage rotation is clockwise in screen coordinates. The render surface
+    // on newer iPads needs one additional clockwise quarter turn.
+    // The surface is portrait now, so a rotated frame needs exactly one quarter
+    // turn and an upside-down frame needs a half turn.
+    UIImageOrientation rotation;
+    switch (frame.rotation) {
+        case ZXFrameRotatedLeft: rotation = UIImageOrientationLeft; break;
+        case ZXFrameRotatedRight: rotation = UIImageOrientationRight; break;
+        case ZXFrameUpsideDown: rotation = UIImageOrientationDown; break;
+        default: rotation = UIImageOrientationUp; break;
+    }
+    if (!capture || rotation == UIImageOrientationUp) {
+        return capture;
     }
 
-    return capture;
+    UIImage *image = [UIImage imageWithCGImage:capture scale:1.0 orientation:rotation];
+    CGImageRelease(capture);
+
+    // Draw straight into a bitmap context at the frame size. This keeps exactly
+    // one backing store alive for the duration of the call, instead of the extra
+    // UIImage that UIGraphicsBeginImageContextWithOptions produced.
+    size_t outW = (size_t)frame.width;
+    size_t outH = (size_t)frame.height;
+    size_t bpr = outW * 4;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) {
+        return NULL;
+    }
+    CGContextRef ctx = CGBitmapContextCreate(NULL, outW, outH, 8, bpr, cs,
+                                             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        return NULL;
+    }
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
+    UIGraphicsPushContext(ctx);
+    [image drawInRect:CGRectMake(0, 0, outW, outH)];
+    UIGraphicsPopContext();
+    CGImageRef result = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!result) {
+        return NULL;
+    }
+    NSLog(@"com.zjx.springboard: output=%zux%zu frame=%dx%d",
+          CGImageGetWidth(result), CGImageGetHeight(result), frame.width, frame.height);
+    return result;
 }
 
 
